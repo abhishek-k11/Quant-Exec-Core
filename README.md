@@ -1,119 +1,202 @@
-# trading-infra
+# Quant-Exec-Core
 
-Two small, independent asyncio modules:
+Two independent Python modules for the IX7 Quant Systems Engineering assessment:
 
-- **`market_data`**: keeps a live top-of-book feed running (Binance by default) and hands quotes to whoever needs them.
-- **`order_executor`**: sends orders to an exchange without going over its rate limits. It also handles 429s, retries and cancel priority.
+1. **`market_data`**: consumes live ticks over WebSocket from a local publisher, fans them out to several strategies, builds 1-minute OHLC candles on exchange time and writes finished candles to CSV.
+2. **`order_executor`**: a trade order executor that never sends more than **10 order actions (place + modify + cancel combined) in any rolling second**, even with many producers sending at once. A simulated exchange logs every dispatched request to CSV so the limit can be checked afterwards.
 
-Neither module imports the other. You'd normally wire them together in a strategy, but they're kept apart on purpose so each can be tested and swapped out on its own.
+The modules don't import each other. Each has its own entry point and its own tests.
 
-Python 3.10+. The only runtime dependency is `websockets`, and you only need it for the real Binance feed.
+---
 
-```
+## Requirements and setup
+
+- Python **3.11 or newer** (tested on 3.13 Linux and 3.15 Windows)
+- One runtime dependency: `websockets` (pinned in `requirements.txt`). `pytest` is only needed for the tests.
+- No database, no API keys, no internet. Everything runs on `127.0.0.1`.
+
+```bash
+python -m venv .venv
+# Windows:      .venv\Scripts\activate
+# Linux/macOS:  source .venv/bin/activate
 pip install -r requirements.txt
-python -m pytest tests
-
-python examples/watch_quotes.py --sim          # offline
-python examples/watch_quotes.py BTCUSDT        # live Binance
-python examples/order_burst.py --orders 50
-python examples/order_burst.py --no-limiter    # see the 429s you'd get otherwise
 ```
 
-## Layout
+## Running
+
+**Market data module.** It starts its own local publisher by default:
+
+```bash
+python -m market_data                     # runs 2 minutes, writes output/candles.csv
+python -m market_data --minutes 5
+python -m market_data --interval 5        # 5-second candles, quicker to watch
+```
+
+To run the publisher as a separate process (closer to a real feed):
+
+```bash
+python -m market_data.publisher --port 8765          # terminal 1
+python -m market_data --url ws://127.0.0.1:8765      # terminal 2
+```
+
+Stopping the publisher while the client runs shows the reconnect logic. Ctrl+C stops either one cleanly: open candles are written with `complete=0` and the file is closed.
+
+**Order executor:**
+
+```bash
+python -m order_executor                                   # 5 producers, writes output/dispatched_actions.csv
+python -m order_executor --producers 10 --orders 10 --latency 0.3
+python -m order_executor.verify output/dispatched_actions.csv   # independent check of the log
+```
+
+## Tests
+
+```bash
+python -m pytest
+```
+
+59 tests, about 10 seconds. They cover tick validation, candle rules (boundaries, duplicates, out-of-order, late ticks), CSV schema and flushing, the real WebSocket path (fan-out, bad messages, reconnects, a publisher that starts late, slow consumers, full shutdown), the limiter's exact timing, and the executor under concurrent load from asyncio tasks and from OS threads.
+
+Timing-sensitive tests use an injected fake clock, so they check exact timestamps without sleeping. A few integration tests run in real time on purpose.
+
+## Example output
 
 ```
-market_data/
-  models.py      Quote
-  sources.py     BinanceBookTicker (websocket), RandomWalkSource (offline)
-  feed.py        MarketDataFeed, Subscription
-order_executor/
-  limiter.py     SlidingWindow, RateLimiter
-  executor.py    OrderExecutor
-  models.py      Order, Ack
-  errors.py      exchange error types
-  paper.py       PaperExchange - in-memory venue with its own rate limit
-examples/
-tests/
+$ python -m market_data --minutes 1.1
+16:36:02 INFO    candles: HDFCBANK  11:05 UTC  O 1675.20 H 1676.05 L 1671.00 C 1673.05 V 13358
+16:36:02 INFO    candles: INFY      11:05 UTC  O 1519.90 H 1524.05 L 1516.65 C 1520.90 V 12138
+...
+16:36:41 INFO    market_data.recorder: writing 4 unfinished candle(s) with complete=0
+ran 66s on ws://127.0.0.1:45301
+messages 1325  valid ticks 1321  invalid 4  duplicates 26  late 0
+candles written 8 -> output/candles.csv
+signals: it-desk 40, all-desk 49
+```
+
+`output/candles.csv`:
+
+```
+instrument,start,end,open,high,low,close,volume,trades,complete
+HDFCBANK,2026-12-01T11:07:00.000Z,2026-12-01T11:08:00.000Z,1673.90,1674.70,1670.50,1670.75,1155,13,0
+```
+
+```
+$ python -m order_executor --producers 10 --orders 10 --latency 0.3
+producers 10, actions requested 165
+sent to exchange 88  merged into queued place 27  cancelled before sending 25  modifies dropped by a cancel 0  errors 0
+took 8.35s
+max actions in any rolling 1s window: 10 (limit 10) OK
+```
+
+`output/dispatched_actions.csv`:
+
+```
+seq,received_at_utc,received_mono,action,order_id,symbol,side,qty,price
+1,2026-12-01T10:58:45.031478+00:00,164.309813,PLACE,C000001,INFY,BUY,85,1505.9
 ```
 
 ---
 
-## Market data
+## Module 1: market data
 
-```python
-feed = MarketDataFeed(BinanceBookTicker(), ["BTCUSDT", "ETHUSDT"], stale_after=5)
-async with feed:
-    q = await feed.wait_for("BTCUSDT", timeout=5)   # first quote
-    feed.latest("ETHUSDT")                          # last seen, no await
-    feed.is_stale("ETHUSDT")                        # older than stale_after?
+### Components
 
-    async for quote in feed.subscribe(["BTCUSDT"]):
-        ...
+| File | Responsibility |
+|---|---|
+| `publisher.py` | Local WebSocket server. Random-walk trades for 4 NSE names; can inject duplicates, out-of-order ticks and malformed messages. Runnable on its own. |
+| `models.py` | `Tick`, `Candle`, and `parse_tick()`, which validates every field and converts timestamps to UTC. |
+| `feed.py` | `MarketDataFeed`: one upstream connection, reconnect with backoff, parse once, fan out. `Subscription`: one bounded queue per strategy. |
+| `candles.py` | `CandleAggregator`: OHLCV per instrument per interval on exchange time; duplicate and late-tick rules. |
+| `recorder.py` | `CandleRecorder`: links the aggregator to the CSV writer; closes candles when the feed is quiet; flushes on shutdown. |
+| `storage.py` | `CsvCandleWriter`: fixed schema, header once, flush per batch, fsync on close. |
+| `strategies.py` | Sample `MovingAverageCross` strategy and a candle printer. |
+
+### Data flow
+
+```
+publisher --ws--> MarketDataFeed --parse once--+--> CandleRecorder (inline) --> candles.csv
+                                               +--> it-desk queue  --> strategy task
+                                               +--> all-desk queue --> strategy task
 ```
 
-### Decisions
+### Tick handling rules (the open questions in the brief)
 
-**Top of book only (`@bookTicker`).** The goal was "live market data", and most consumers (pricing, sanity checks before sending an order, spread monitoring) only need best bid/ask. Keeping a full depth book means snapshot + diff sync and sequence-gap handling, which is a project of its own. The `QuoteSource` protocol is a single async generator, so a depth source can be added later without touching the feed.
+| Case | Decision | Why |
+|---|---|---|
+| Which candle a tick belongs to | Its **exchange** timestamp floored to the minute. `09:15:59.999` is in 09:15; `09:16:00.000` is in 09:16. | The brief requires exchange time; local arrival time drifts with network delay. |
+| Open / close | Open = price of the **earliest** timestamp, close = price of the **latest**, whatever the arrival order. Equal timestamps: the later arrival is the close. | A late-arriving early trade is still the first trade of that minute. |
+| Duplicates | Same instrument + timestamp + price + quantity as a tick already in that candle -> dropped and counted. | The feed has no trade ID, so this is the closest identity available. Trade-off: two genuinely identical trades in the same millisecond would count once. With a trade ID I'd use that. |
+| Out of order, candle still open | Accepted normally. | |
+| When a candle closes | When the **watermark** (latest exchange time seen on any instrument) passes candle end + `grace` (2s by default). | Gives stragglers a short window. The watermark is shared, so a quiet instrument's candle still closes on time. |
+| Out of order, candle already closed | Dropped and counted as `late`. | The row is already on disk; rewriting CSV history would be worse. |
+| Feed goes quiet | A 1s timer advances the watermark with an *estimated* exchange clock: last exchange time + local time since it arrived. | Otherwise the last candle before a pause would wait for the next tick. |
+| Shutdown | Open candles are written with `complete=0`, then the file is fsynced and closed. | Nothing is lost, and readers can filter partial bars. |
+| Invalid message | Logged at debug level, counted in `invalid`, skipped. The connection stays up. | One bad message shouldn't drop the feed. |
 
-**The source doesn't reconnect; the feed does.** A source just yields quotes until its connection breaks. `MarketDataFeed` owns the retry loop: exponential backoff from 0.5s up to 30s with jitter, and the backoff resets as soon as a quote gets through. This also covers Binance's forced disconnect every 24h with no special handling.
+### Other design decisions
 
-**Slow consumers lose old quotes and don't slow the feed down.** Every subscriber gets its own bounded queue (1000 by default). When it's full, the *oldest* quote is dropped and `sub.dropped` goes up. A stale best bid/ask has no value once a newer one exists, and the other choice (backpressure) would let one slow strategy stall the socket for everyone else. If a consumer needs every tick, give it a bigger `maxsize` and watch `dropped`.
+- **One upstream connection, parsed once.** Strategies never open their own sockets. Fan-out uses an instrument -> subscribers index, so each tick only touches the strategies that asked for that instrument.
+- **Candles are built inline, strategies get queues.** Aggregation is a few comparisons, so it runs in the receive path and always sees every tick. Each strategy has its own bounded queue; a slow strategy loses its *oldest* ticks (counted in `dropped`) instead of stalling the feed or the candles.
+- **Reconnect.** Exponential backoff from 0.5s to 10s with jitter, reset after a successful connect. Keepalive pings detect dead connections. Ticks sent while disconnected are lost, because the publisher has no replay.
+- **CSV.** One file, fixed header; appending to a file with a different header is refused. Each batch of closed candles is flushed right away, so a crash only loses candles that were still open.
 
-**Staleness is checked by the caller.** The feed doesn't throw anything away when quotes get old. `is_stale()` compares local receive time with `stale_after`. The decision about what to do with an old price belongs to the caller ("don't quote", "widen", "cancel everything"), so the feed doesn't make it.
+## Module 2: order executor
 
-**Bad data is filtered at the edge.** Crossed quotes (bid > ask) and symbols we didn't subscribe to are dropped before they reach `latest()` or any subscriber.
+### Components
 
-**Timestamps are local receive time.** `bookTicker` has no exchange timestamp. `received_at` is `time.time()` when the message arrived, and that's also what staleness should be measured against.
+| File | Responsibility |
+|---|---|
+| `limiter.py` | `RollingWindowLimiter`: exact "at most N in any rolling window" limit. |
+| `executor.py` | `OrderExecutor`: one queue for place/modify/cancel, a single dispatcher, thread-safe entry points. |
+| `exchange.py` | `SimulatedExchange`: accepts everything, logs each request with timestamps to CSV. It does no rate limiting itself, so the log is honest evidence. |
+| `verify.py` | Reads a dispatch log and reports the most actions in any rolling second. |
+| `__main__.py` | Demo with several producers placing, modifying and cancelling at full speed. |
 
----
+### How it works
 
-## Order executor
-
-```python
-limiter = RateLimiter([
-    SlidingWindow(1200, 60, "weight"),
-    SlidingWindow(50, 10, "orders"),
-])
-executor = OrderExecutor(
-    client, limiter,
-    workers=4,
-    place_cost={"weight": 1, "orders": 1},
-    cancel_cost={"weight": 1},              # cancels don't count as orders on most venues
-    max_queue_delay=2.0,
-)
-async with executor:
-    ack = await executor.submit(Order("BTCUSDT", Side.BUY, 0.01, 60_000))
-    await executor.cancel("BTCUSDT", ack.client_order_id)
+```
+producer tasks / threads --> priority queue --> dispatcher --> limiter.acquire() --> exchange.submit()
+                                (cancel > modify > place, FIFO within)               reply awaited in its own task
 ```
 
-`client` is anything with `place_order(order)` and `cancel_order(symbol, client_order_id)` coroutines that raise the error types in `errors.py`. `PaperExchange` is the reference implementation.
+1. Producers call `place / modify / cancel` (or the `*_threadsafe` versions from other threads). That only enqueues the action and returns a future. Producers never touch the limiter, so nothing can bypass it.
+2. A **single dispatcher** takes the next action, waits for a slot, and sends it **in the same step, with no `await` in between**. The exchange sees the request at the time the slot was taken.
+3. The reply is awaited in a separate task, so a slow exchange doesn't delay the next dispatch. With 0.5s replies, 20 actions still finish in about 1.5s instead of 10s.
 
-### Decisions
+### Design decisions
 
-**Sliding window log, not a token bucket.** Exchanges publish limits as "N per window". A token bucket with capacity N and refill N/window can let through close to **2N** in a single window (empty the full bucket, then use everything that refills). That's exactly the burst that gets you a 429 or a temporary IP ban. A sliding log of `(timestamp, cost)` guarantees that no window of that length ever holds more than N, whether the exchange counts with fixed or rolling windows. The cost is memory proportional to the limit (a few thousand entries at most), which doesn't matter here.
+- **Sliding window log, not a token bucket or per-second counter.** The limiter keeps the timestamps of the last 10 dispatches (a `deque(maxlen=10)`). The next one is allowed only when the oldest is at least 1s old, so no rolling second can hold 11. A token bucket (capacity 10, refill 10/s) can let about 20 through in one second around a refill, and a fixed per-second counter can let 20 through across a second boundary (10 at 0.99s, 10 at 1.01s). Memory and time per check are O(1).
+- **Safety margin (5ms).** The window used is 1.005s. It covers jitter between our timestamp and the exchange's. Throughput cost is 0.5%.
+- **Single dispatcher.** Ordering and the limit are easy to reason about: one place takes slots. The limiter also has its own lock, so it stays correct if several dispatchers are ever used.
+- **Priority: cancel > modify > place.** Removing risk beats adding it. A cancel queued behind a burst of new orders goes out first.
+- **Not wasting slots** (the brief asks for efficient scheduling):
+  - Cancelling an order whose PLACE is still queued removes both; nothing reaches the exchange (`CANCELLED_LOCALLY`).
+  - Modifying an order whose PLACE is still queued updates the queued PLACE (`MERGED`).
+  - A cancel drops any queued MODIFY of the same order (`SUPERSEDED`).
+  These also stop a cancel or modify from overtaking its own placement.
+- **asyncio, not threads, inside the executor.** The work is waiting on I/O and timers. One event loop needs no locks around the queue and order maps, because asyncio only switches tasks at `await`. Thread producers are still supported through `run_coroutine_threadsafe`.
+- **Shutdown.** `stop()` (and a normal `async with` exit) sends everything still queued. `stop(drain=False)`, or an exception inside `async with`, fails queued actions with `ExecutorClosed`, including the one waiting for a slot. New actions after stop are refused.
 
-**Several windows, all checked before anything is recorded.** Real venues enforce several limits at the same time. A request waits until *every* window has room, and only then gets recorded in all of them. Recording window by window would use up capacity in one window while the request was still blocked by another. Costs can be set per window, so a cancel can count against "weight" and not against "orders".
+## Performance considerations
 
-**Leave some headroom.** We record a request when we send it, but the exchange counts it when it arrives, and network jitter can squeeze requests closer together. Configure about 90% of the published limit. The example uses 9 for a limit of 10.
+- **Market data:** every message is parsed once, whatever the number of strategies. Fan-out is indexed by instrument. Candle updates are O(1) per tick; closing scans only open candles (at most two per instrument). CSV writes happen about once a minute per instrument, so a synchronous write and flush in the event loop costs microseconds. At very high tick rates, JSON parsing would be the bottleneck: `orjson`, or moving parsing to another process, would be the next step.
+- **Executor:** throughput is capped at exactly the limit (10/s) whatever the exchange latency, because replies are awaited concurrently. Limiter checks are O(1). Dropping and merging queued actions means fewer of the 10 slots are spent on actions that would be pointless.
+- **Tests** use a fake clock, so the timing logic is checked to the millisecond without slow, flaky sleeps.
 
-**FIFO waiting.** `acquire()` waits behind a lock, so requests go out in the order they asked. Without it, a request that just arrived can grab a free slot ahead of one that has been waiting, and under load the waiting one can be starved.
+## Limitations and next steps
 
-**Cancels go first.** Jobs sit in a priority queue, and cancels outrank new orders. When you're throttled and trying to get out of the market, the cancel shouldn't have to wait behind 40 new orders. One consequence: if you cancel an order that is *still queued*, the cancel can reach the exchange first and come back as "unknown order". Wait for the placement ack before cancelling (see `examples/order_burst.py`).
+- No replay after a reconnect, so ticks during the gap are lost and candles may be thin. A real feed would need sequence numbers plus a snapshot or replay request.
+- The duplicate rule is a heuristic without trade IDs (see above).
+- A tick with a timestamp far in the future would push the watermark forward and close candles early. A real system should reject ticks beyond a maximum clock skew.
+- The executor handles one account/session limit in one process. Several processes sharing one limit would need a shared limiter, for example SQLite with a lock, or a small dispatcher service.
+- The simulated exchange accepts everything. Rejections, partial fills and order state tracking are out of scope.
 
-**Retries use the same client order id.** A timeout after sending means we don't know whether the order went through. Retrying with the same `client_order_id` is safe: the venue either accepts it or recognises the duplicate (`PaperExchange` returns the existing ack). A new id would risk filling twice. Only `TransientError` (timeouts, 5xx) and `RateLimitExceeded` are retried. `OrderRejected` is final.
+## Project layout
 
-**A 429 from the exchange pauses everyone.** If the venue rate-limits us anyway (a shared API key, another process, clock drift), the limiter pauses *all* traffic for `Retry-After` seconds, not only the request that failed. Ignoring a 429 on Binance escalates to a 418 IP ban.
-
-**Orders can expire in the queue; cancels can't.** With `max_queue_delay` set, an order that waited too long (mostly on the limiter) fails with `OrderExpired` before it's sent. A limit price worked out from a quote 5 seconds ago probably isn't what you want on the book anymore. Cancels never expire.
-
-**Shutdown.** `stop(drain=True)` (and a clean `async with` exit) sends everything still queued. `stop(drain=False)` fails pending futures with `ExecutorClosed`. Leaving the context manager because of an exception doesn't drain.
-
----
-
-## Not done / would do next
-
-- Full depth book (snapshot + diff, gap detection) as another `QuoteSource`
-- A real exchange client (signed REST) for the executor. Only the paper venue is included
-- Reading the venue's used-weight headers (`X-MBX-USED-WEIGHT-1M`) to resync the limiter
-- Sharing the limiter across processes (Redis) when several bots use the same key
-- Metrics export: the counters exist (`feed.reconnects`, `sub.dropped`, `executor.stats`) but nothing scrapes them
+```
+market_data/       publisher.py feed.py candles.py recorder.py storage.py models.py strategies.py __main__.py
+order_executor/    limiter.py executor.py exchange.py verify.py models.py __main__.py
+tests/             test_md_*.py (market data), test_ex_*.py (executor), conftest.py
+requirements.txt   pinned versions
+pytest.ini
+```

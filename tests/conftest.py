@@ -1,12 +1,9 @@
 import asyncio
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import socket
 
 
 class FakeClock:
-    """Manual clock so rate limiter tests don't actually sleep."""
+    """Manual clock: sleep() moves time forward instantly, so timing tests are exact and fast."""
 
     def __init__(self, start: float = 1000.0):
         self.now = start
@@ -17,3 +14,9 @@ class FakeClock:
     async def sleep(self, seconds: float) -> None:
         self.now += seconds
         await asyncio.sleep(0)
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]

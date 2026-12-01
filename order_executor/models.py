@@ -1,8 +1,20 @@
 from __future__ import annotations
 
-import uuid
-from dataclasses import dataclass, field
+import itertools
+from dataclasses import dataclass
 from enum import Enum
+
+_ids = itertools.count(1)
+
+
+def new_order_id() -> str:
+    return f"C{next(_ids):06d}"
+
+
+class ActionType(str, Enum):
+    PLACE = "PLACE"
+    MODIFY = "MODIFY"
+    CANCEL = "CANCEL"
 
 
 class Side(str, Enum):
@@ -10,34 +22,22 @@ class Side(str, Enum):
     SELL = "SELL"
 
 
-class OrderType(str, Enum):
-    LIMIT = "LIMIT"
-    MARKET = "MARKET"
-
-
-def new_client_id() -> str:
-    return "ox-" + uuid.uuid4().hex[:20]
-
-
 @dataclass(frozen=True)
-class Order:
-    symbol: str
-    side: Side
-    qty: float
+class Action:
+    """One exchange-bound request. All three types share the same rate limit."""
+
+    type: ActionType
+    order_id: str
+    symbol: str | None = None
+    side: Side | None = None
+    qty: int | None = None
     price: float | None = None
-    type: OrderType = OrderType.LIMIT
-    client_order_id: str = field(default_factory=new_client_id)
-
-    def __post_init__(self):
-        if self.qty <= 0:
-            raise ValueError("qty must be positive")
-        if self.type is OrderType.LIMIT and (self.price is None or self.price <= 0):
-            raise ValueError("limit orders need a positive price")
 
 
 @dataclass(frozen=True)
-class Ack:
-    client_order_id: str
-    exchange_order_id: str
-    status: str  # whatever the venue says: NEW, FILLED, CANCELED ...
-    attempts: int = 1
+class Result:
+    type: ActionType
+    order_id: str
+    status: str                       # SENT | MERGED | CANCELLED_LOCALLY | SUPERSEDED
+    exchange_seq: int | None = None   # only when it actually reached the exchange
+    dispatched_at: float | None = None

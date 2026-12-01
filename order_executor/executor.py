@@ -1,185 +1,236 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import itertools
 import logging
 import time
-from dataclasses import dataclass, field
-from enum import IntEnum
-from typing import Any, Awaitable, Callable, Protocol
+from dataclasses import dataclass, field, replace
+from typing import Awaitable, Callable, Protocol
 
-from .errors import (ExecutorClosed, OrderExpired, OrderRejected, RateLimitExceeded,
-                     RetriesExhausted, TransientError)
-from .limiter import Cost, RateLimiter
-from .models import Ack, Order
+from .limiter import RollingWindowLimiter
+from .models import Action, ActionType, Result, Side
 
 log = logging.getLogger(__name__)
 
-
-class ExchangeClient(Protocol):
-    async def place_order(self, order: Order) -> Ack: ...
-    async def cancel_order(self, symbol: str, client_order_id: str) -> Ack: ...
+# lower runs first: taking risk off beats putting new risk on
+PRIORITY = {ActionType.CANCEL: 0, ActionType.MODIFY: 1, ActionType.PLACE: 2}
 
 
-class Priority(IntEnum):
-    # lower runs first. Cancels jump the queue: getting out of a position or
-    # pulling a stale quote matters more than putting new risk on.
-    CANCEL = 0
-    PLACE = 1
+class Exchange(Protocol):
+    def submit(self, action: Action) -> Awaitable[int]:
+        """Put the request on the wire now; the awaitable is the reply."""
+
+
+class ExecutorClosed(RuntimeError):
+    pass
 
 
 @dataclass(order=True)
 class _Job:
     priority: int
     seq: int
-    kind: str = field(compare=False)
-    call: Callable[[], Awaitable[Ack]] = field(compare=False)
-    cost: Cost = field(compare=False)
+    action: Action = field(compare=False)
     future: asyncio.Future = field(compare=False)
-    enqueued_at: float = field(compare=False)
-    expires: bool = field(compare=False, default=True)
+    dropped: bool = field(compare=False, default=False)
 
 
 class OrderExecutor:
-    def __init__(self, client: ExchangeClient, limiter: RateLimiter, *,
-                 workers: int = 2, max_retries: int = 3, retry_delay: float = 0.2,
-                 default_retry_after: float = 1.0,
-                 max_queue_delay: float | None = None,
-                 place_cost: Cost = 1, cancel_cost: Cost = 1,
-                 clock: Callable[[], float] = time.monotonic):
-        self.client = client
-        self.limiter = limiter
-        self.n_workers = workers
-        self.max_retries = max_retries
-        self.retry_delay = retry_delay
-        self.default_retry_after = default_retry_after
-        self.max_queue_delay = max_queue_delay
-        self.place_cost = place_cost
-        self.cancel_cost = cancel_cost
-        self._clock = clock
+    """Every place / modify / cancel goes through one queue and one limiter.
 
+    * Producers (tasks, or threads via the ``*_threadsafe`` methods) only
+      enqueue; they never touch the limiter themselves, so nobody can skip it.
+    * A single dispatcher pulls jobs in priority + FIFO order, waits for a
+      slot and sends the request in the same step, with no await in between,
+      so the exchange sees it at the time the slot was taken. The reply is
+      awaited in its own task - a slow exchange doesn't hold up the next send.
+    * While a PLACE is still queued, a MODIFY of that order is folded into it
+      and a CANCEL removes it. Neither costs a slot.
+    * A CANCEL also drops any MODIFY of the same order still waiting in the
+      queue - modifying an order we're about to cancel is a wasted slot.
+    """
+
+    def __init__(self, exchange: Exchange, limiter: RollingWindowLimiter | None = None,
+                 *, clock: Callable[[], float] = time.monotonic):
+        self.exchange = exchange
+        self.limiter = limiter or RollingWindowLimiter(clock=clock)
+        self._clock = clock
         self._queue: asyncio.PriorityQueue[_Job] = asyncio.PriorityQueue()
         self._seq = itertools.count()
-        self._workers: list[asyncio.Task] = []
-        self._closed = False
-        self.stats: dict[str, int] = dict(sent=0, ok=0, rejected=0, rate_limited=0,
-                                          transient=0, expired=0, failed=0)
+        self._queued_places: dict[str, _Job] = {}
+        self._queued_modifies: dict[str, list[_Job]] = {}
+        self._in_flight: set[asyncio.Task] = set()
+        self._dispatcher: asyncio.Task | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._closed = True
+        self.stats = {"requested": 0, "dispatched": 0, "merged": 0, "cancelled_locally": 0,
+                      "superseded": 0, "failed": 0}
 
-    # ---- public API ------------------------------------------------------
+    # ---- public API (call from the event loop) ---------------------------
 
-    def submit(self, order: Order) -> asyncio.Future:
-        return self._enqueue(Priority.PLACE, "place",
-                             lambda: self.client.place_order(order), self.place_cost)
+    def place(self, order_id: str, symbol: str, side: Side, qty: int, price: float) -> asyncio.Future:
+        if qty <= 0 or price <= 0:
+            raise ValueError("qty and price must be positive")
+        return self._submit(Action(ActionType.PLACE, order_id, symbol, side, qty, price))
 
-    def cancel(self, symbol: str, client_order_id: str) -> asyncio.Future:
-        # cancels never expire - a late cancel is still better than none
-        return self._enqueue(Priority.CANCEL, "cancel",
-                             lambda: self.client.cancel_order(symbol, client_order_id),
-                             self.cancel_cost, expires=False)
+    def modify(self, order_id: str, *, qty: int | None = None, price: float | None = None) -> asyncio.Future:
+        if qty is None and price is None:
+            raise ValueError("modify needs a new qty or price")
+        return self._submit(Action(ActionType.MODIFY, order_id, qty=qty, price=price))
 
-    @property
-    def pending(self) -> int:
-        return self._queue.qsize()
+    def cancel(self, order_id: str) -> asyncio.Future:
+        return self._submit(Action(ActionType.CANCEL, order_id))
+
+    # ---- same, from another thread --------------------------------------
+
+    def place_threadsafe(self, *args, **kw) -> concurrent.futures.Future:
+        return self._from_thread(self.place, *args, **kw)
+
+    def modify_threadsafe(self, *args, **kw) -> concurrent.futures.Future:
+        return self._from_thread(self.modify, *args, **kw)
+
+    def cancel_threadsafe(self, *args, **kw) -> concurrent.futures.Future:
+        return self._from_thread(self.cancel, *args, **kw)
+
+    def _from_thread(self, fn, *args, **kw) -> concurrent.futures.Future:
+        if self._loop is None:
+            raise ExecutorClosed("executor not started")
+
+        async def call():
+            return await fn(*args, **kw)
+
+        return asyncio.run_coroutine_threadsafe(call(), self._loop)
+
+    # ---- lifecycle --------------------------------------------------------
 
     async def start(self) -> None:
-        if self._workers:
+        if self._dispatcher:
             return
+        self._loop = asyncio.get_running_loop()
         self._closed = False
-        self._workers = [asyncio.create_task(self._worker(i), name=f"order-worker-{i}")
-                         for i in range(self.n_workers)]
+        self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="order-dispatcher")
 
     async def stop(self, drain: bool = True) -> None:
-        """Stop accepting work. With drain=True whatever is queued still gets sent."""
+        """Stop taking new actions. drain=True sends what's queued first."""
         self._closed = True
-        if drain:
+        if drain and self._dispatcher:
             await self._queue.join()
-        for t in self._workers:
-            t.cancel()
-        await asyncio.gather(*self._workers, return_exceptions=True)
-        self._workers = []
+        if self._dispatcher:
+            self._dispatcher.cancel()
+            await asyncio.gather(self._dispatcher, return_exceptions=True)
+            self._dispatcher = None
         while not self._queue.empty():
             job = self._queue.get_nowait()
             if not job.future.done():
-                job.future.set_exception(ExecutorClosed("executor stopped"))
+                job.future.set_exception(ExecutorClosed("executor stopped before sending"))
             self._queue.task_done()
+        self._queued_places.clear()
+        self._queued_modifies.clear()
+        if self._in_flight:
+            await asyncio.gather(*self._in_flight, return_exceptions=True)
 
     async def __aenter__(self):
         await self.start()
         return self
 
-    async def __aexit__(self, *exc):
-        await self.stop(drain=exc[0] is None)
+    async def __aexit__(self, exc_type, *_):
+        await self.stop(drain=exc_type is None)
 
-    # ---- internals -------------------------------------------------------
+    @property
+    def pending(self) -> int:
+        return self._queue.qsize()
 
-    def _enqueue(self, prio: Priority, kind: str, call, cost: Cost, expires: bool = True):
+    # ---- internals ----------------------------------------------------------
+
+    def _submit(self, action: Action) -> asyncio.Future:
         if self._closed:
-            raise ExecutorClosed("executor is not accepting orders")
+            raise ExecutorClosed("executor is not accepting actions")
+        self.stats["requested"] += 1
         fut = asyncio.get_running_loop().create_future()
-        self._queue.put_nowait(_Job(int(prio), next(self._seq), kind, call, cost, fut,
-                                    self._clock(), expires))
+        queued = self._queued_places.get(action.order_id)
+
+        if queued is not None and action.type is ActionType.CANCEL:
+            # never reached the exchange, so nothing to cancel there
+            queued.dropped = True
+            del self._queued_places[action.order_id]
+            queued.future.set_result(Result(ActionType.PLACE, action.order_id, "CANCELLED_LOCALLY"))
+            fut.set_result(Result(ActionType.CANCEL, action.order_id, "CANCELLED_LOCALLY"))
+            self.stats["cancelled_locally"] += 1
+            return fut
+
+        if queued is not None and action.type is ActionType.MODIFY:
+            queued.action = replace(queued.action,
+                                    qty=action.qty if action.qty is not None else queued.action.qty,
+                                    price=action.price if action.price is not None else queued.action.price)
+            fut.set_result(Result(ActionType.MODIFY, action.order_id, "MERGED"))
+            self.stats["merged"] += 1
+            return fut
+
+        if action.type is ActionType.CANCEL:
+            for stale in self._queued_modifies.pop(action.order_id, []):
+                stale.dropped = True
+                stale.future.set_result(Result(ActionType.MODIFY, action.order_id, "SUPERSEDED"))
+                self.stats["superseded"] += 1
+
+        job = _Job(PRIORITY[action.type], next(self._seq), action, fut)
+        if action.type is ActionType.PLACE:
+            self._queued_places[action.order_id] = job
+        elif action.type is ActionType.MODIFY:
+            self._queued_modifies.setdefault(action.order_id, []).append(job)
+        self._queue.put_nowait(job)
         return fut
 
-    async def _worker(self, idx: int) -> None:
+    async def _dispatch_loop(self) -> None:
         while True:
             job = await self._queue.get()
             try:
-                if job.future.cancelled():
+                if job.dropped or job.future.cancelled():
                     continue
                 try:
-                    result = await self._run(job)
+                    sent_at = await self.limiter.acquire()
                 except asyncio.CancelledError:
+                    # stopped while this job was waiting for a slot
                     if not job.future.done():
-                        job.future.set_exception(ExecutorClosed("worker cancelled"))
+                        job.future.set_exception(ExecutorClosed("executor stopped before sending"))
                     raise
+                # a cancel/modify may have landed while we waited for the slot
+                if job.dropped:
+                    continue  # the slot goes unused, which only errs on the safe side
+                self._forget(job)
+                try:
+                    reply = self.exchange.submit(job.action)
                 except Exception as exc:
-                    if not job.future.done():
-                        job.future.set_exception(exc)
-                else:
-                    if not job.future.done():
-                        job.future.set_result(result)
+                    self._fail(job, exc)
+                    continue
+                self.stats["dispatched"] += 1
+                task = asyncio.create_task(self._await_reply(job, reply, sent_at))
+                self._in_flight.add(task)
+                task.add_done_callback(self._in_flight.discard)
             finally:
                 self._queue.task_done()
 
-    async def _run(self, job: _Job) -> Ack:
-        last_exc: Exception | None = None
-        for attempt in range(1, self.max_retries + 2):
-            await self.limiter.acquire(job.cost)
+    def _forget(self, job: _Job) -> None:
+        oid = job.action.order_id
+        if job.action.type is ActionType.PLACE:
+            self._queued_places.pop(oid, None)
+        elif job.action.type is ActionType.MODIFY:
+            jobs = self._queued_modifies.get(oid)
+            if jobs and job in jobs:
+                jobs.remove(job)
+                if not jobs:
+                    del self._queued_modifies[oid]
 
-            # checked *after* the limiter wait, since that's where the time goes
-            if job.expires and self.max_queue_delay is not None:
-                age = self._clock() - job.enqueued_at
-                if age > self.max_queue_delay:
-                    self.stats["expired"] += 1
-                    raise OrderExpired(f"{job.kind} waited {age:.2f}s, limit {self.max_queue_delay}s")
-
-            self.stats["sent"] += 1
-            try:
-                ack: Any = await job.call()
-            except RateLimitExceeded as exc:
-                # our limiter and the venue disagree (shared key, clock skew, ...)
-                self.stats["rate_limited"] += 1
-                backoff = exc.retry_after if exc.retry_after is not None else self.default_retry_after
-                log.warning("%s rate limited by exchange, pausing %.2fs", job.kind, backoff)
-                self.limiter.pause(backoff)
-                last_exc = exc
-            except TransientError as exc:
-                self.stats["transient"] += 1
-                delay = self.retry_delay * 2 ** (attempt - 1)
-                log.warning("%s failed (%s), retry %d in %.2fs", job.kind, exc, attempt, delay)
-                last_exc = exc
-                await asyncio.sleep(delay)
-            except OrderRejected:
-                self.stats["rejected"] += 1
-                raise
-            except Exception:
-                self.stats["failed"] += 1
-                raise
-            else:
-                self.stats["ok"] += 1
-                if isinstance(ack, Ack) and ack.attempts != attempt:
-                    ack = Ack(ack.client_order_id, ack.exchange_order_id, ack.status, attempt)
-                return ack
-
+    def _fail(self, job: _Job, exc: Exception) -> None:
         self.stats["failed"] += 1
-        raise RetriesExhausted(f"{job.kind} gave up after {self.max_retries + 1} attempts") from last_exc
+        log.warning("exchange rejected %s %s: %r", job.action.type.value, job.action.order_id, exc)
+        if not job.future.done():
+            job.future.set_exception(exc)
+
+    async def _await_reply(self, job: _Job, reply: Awaitable[int], sent_at: float) -> None:
+        try:
+            seq = await reply
+        except Exception as exc:
+            self._fail(job, exc)
+        else:
+            if not job.future.done():
+                job.future.set_result(Result(job.action.type, job.action.order_id, "SENT", seq, sent_at))
