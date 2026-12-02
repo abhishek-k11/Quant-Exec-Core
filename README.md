@@ -1,7 +1,5 @@
 # Quant-Exec-Core
 
-Two independent Python modules for the IX7 Quant Systems Engineering assessment:
-
 1. **`market_data`**: consumes live ticks over WebSocket from a local publisher, fans them out to several strategies, builds 1-minute OHLC candles on exchange time and writes finished candles to CSV.
 2. **`order_executor`**: a trade order executor that never sends more than **10 order actions (place + modify + cancel combined) in any rolling second**, even with many producers sending at once. A simulated exchange logs every dispatched request to CSV so the limit can be checked afterwards.
 
@@ -18,7 +16,6 @@ The modules don't import each other. Each has its own entry point and its own te
 ```bash
 python -m venv .venv
 # Windows:      .venv\Scripts\activate
-# Linux/macOS:  source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
