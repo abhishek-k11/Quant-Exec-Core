@@ -9,7 +9,7 @@ The modules don't import each other. Each has its own entry point and its own te
 
 ## Requirements and setup
 
-- Python **3.11 or newer** (tested on 3.13 Linux and 3.15 Windows)
+- Python **3.11 or newer**
 - One runtime dependency: `websockets` (pinned in `requirements.txt`). `pytest` is only needed for the tests.
 - No database, no API keys, no internet. Everything runs on `127.0.0.1`.
 
