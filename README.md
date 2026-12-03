@@ -3,7 +3,7 @@
 1. **`market_data`**: consumes live ticks over WebSocket from a local publisher, fans them out to several strategies, builds 1-minute OHLC candles on exchange time and writes finished candles to CSV.
 2. **`order_executor`**: a trade order executor that never sends more than **10 order actions (place + modify + cancel combined) in any rolling second**, even with many producers sending at once. A simulated exchange logs every dispatched request to CSV so the limit can be checked afterwards.
 
-The modules don't import each other. Each has its own entry point and its own tests.
+Both modules are independent and can be run and tested separately.
 
 ---
 
@@ -120,15 +120,15 @@ publisher --ws--> MarketDataFeed --parse once--+--> CandleRecorder (inline) --> 
 
 | Case | Decision | Why |
 |---|---|---|
-| Which candle a tick belongs to | Its **exchange** timestamp floored to the minute. `09:15:59.999` is in 09:15; `09:16:00.000` is in 09:16. | The brief requires exchange time; local arrival time drifts with network delay. |
+| Which candle a tick belongs to | Its **exchange** timestamp floored to the minute. `09:15:59.999` is in 09:15; `09:16:00.000` is in 09:16. | I use the exchange timestamp to assign ticks to candles, since arrival time can vary with network latency. |
 | Open / close | Open = price of the **earliest** timestamp, close = price of the **latest**, whatever the arrival order. Equal timestamps: the later arrival is the close. | A late-arriving early trade is still the first trade of that minute. |
-| Duplicates | Same instrument + timestamp + price + quantity as a tick already in that candle -> dropped and counted. | The feed has no trade ID, so this is the closest identity available. Trade-off: two genuinely identical trades in the same millisecond would count once. With a trade ID I'd use that. |
+| Duplicates | Same instrument + timestamp + price + quantity as a tick already in that candle -> dropped and counted. | Since the feed doesn't provide trade IDs, I identify duplicates using instrument, timestamp, price and quantity. This may occasionally filter out two identical trades occurring in the same millisecond. |
 | Out of order, candle still open | Accepted normally. | |
 | When a candle closes | When the **watermark** (latest exchange time seen on any instrument) passes candle end + `grace` (2s by default). | Gives stragglers a short window. The watermark is shared, so a quiet instrument's candle still closes on time. |
-| Out of order, candle already closed | Dropped and counted as `late`. | The row is already on disk; rewriting CSV history would be worse. |
+| Out of order, candle already closed | Dropped and counted as `late`. | Once a candle has been written, late ticks are ignored to avoid modifying previously recorded data. |
 | Feed goes quiet | A 1s timer advances the watermark with an *estimated* exchange clock: last exchange time + local time since it arrived. | Otherwise the last candle before a pause would wait for the next tick. |
-| Shutdown | Open candles are written with `complete=0`, then the file is fsynced and closed. | Nothing is lost, and readers can filter partial bars. |
-| Invalid message | Logged at debug level, counted in `invalid`, skipped. The connection stays up. | One bad message shouldn't drop the feed. |
+| Shutdown | Open candles are written with `complete=0`, then the file is fsynced and closed. | Incomplete candles are saved with complete=0, allowing consumers to distinguish them from closed candles. |
+| Invalid message | Logged at debug level, counted in `invalid`, skipped. The connection stays up. | Invalid messages are skipped without interrupting the WebSocket connection. |
 
 ### Other design decisions
 
