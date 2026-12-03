@@ -11,7 +11,7 @@ Both modules are independent and can be run and tested separately.
 
 - Python **3.11 or newer**
 - One runtime dependency: `websockets` (pinned in `requirements.txt`). `pytest` is only needed for the tests.
-- No database, no API keys, no internet. Everything runs on `127.0.0.1`.
+- No database, no API keys, no internet. Runs on `127.0.0.1`.
 
 ```bash
 python -m venv .venv
