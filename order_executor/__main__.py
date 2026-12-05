@@ -1,6 +1,4 @@
-"""Demo: several producers fire order actions at once; the executor keeps it to 10/s.
-
-    python -m order_executor
+""" python -m order_executor
     python -m order_executor --producers 8 --orders 15 --latency 0.2
 """
 from __future__ import annotations

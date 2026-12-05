@@ -38,7 +38,7 @@ class _Job:
 class OrderExecutor:
     """Every place / modify / cancel goes through one queue and one limiter.
 
-    * Producers (tasks, or threads via the ``*_threadsafe`` methods) only
+    * Producers (tasks, or threads via the "*_threadsafe" methods) only
       enqueue; they never touch the limiter themselves, so nobody can skip it.
     * A single dispatcher pulls jobs in priority + FIFO order, waits for a
       slot and sends the request in the same step, with no await in between,
@@ -81,7 +81,7 @@ class OrderExecutor:
     def cancel(self, order_id: str) -> asyncio.Future:
         return self._submit(Action(ActionType.CANCEL, order_id))
 
-    # ---- same, from another thread --------------------------------------
+    # ---- API call from another thread --------------------------------------
 
     def place_threadsafe(self, *args, **kw) -> concurrent.futures.Future:
         return self._from_thread(self.place, *args, **kw)

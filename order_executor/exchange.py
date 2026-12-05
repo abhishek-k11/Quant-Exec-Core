@@ -1,4 +1,4 @@
-"""Simulated exchange: accepts every request and logs it to CSV with a timestamp.
+"""Accepts every request and logs it to CSV with a timestamp.
 
 It deliberately does no rate limiting of its own - the CSV is the evidence
 that the executor never sent more than the limit, and verify.py checks it.
