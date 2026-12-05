@@ -1,4 +1,3 @@
-"""Sample strategies. They only show that distribution works - no real trading."""
 from __future__ import annotations
 
 import logging

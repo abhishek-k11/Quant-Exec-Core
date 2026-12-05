@@ -1,4 +1,4 @@
-"""Local WebSocket tick publisher (stands in for the exchange feed).
+"""Local WebSocket tick publisher
 
 Broadcasts random-walk trades for a few instruments to every connected
 client. It can also inject the messy stuff a real feed sends now and then:

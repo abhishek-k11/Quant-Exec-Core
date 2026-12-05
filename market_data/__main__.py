@@ -1,5 +1,4 @@
-"""Run the whole market data module.
-
+"""
     python -m market_data                         # starts its own local publisher
     python -m market_data --minutes 3
     python -m market_data --url ws://127.0.0.1:8765   # use a publisher you started yourself

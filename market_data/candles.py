@@ -1,6 +1,6 @@
 """1-minute OHLC aggregation on exchange time.
 
-Rules (also in the README):
+Rules:
 
 * A tick goes into the bucket of its *exchange* timestamp, floored to the
   interval. 09:15:59.999 is in the 09:15 candle, 09:16:00.000 is in 09:16.
